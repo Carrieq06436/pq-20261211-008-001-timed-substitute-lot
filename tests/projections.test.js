@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {board, detail, trace, traceCsv, transfers} from '../ledger/views.js';
+import {backing, proposal, reserved, state} from './support.js';
+
+test('旧版报告仅显示已发生的工位及试次，其他工单的站事件不会进入', t => {
+  const app = state(t);
+  const first = reserved(app);
+  const second = reserved(app, {title: '安装支架'});
+  app.next('start', {orderId: first, operator: '早班'});
+  app.next('conclude', {orderId: first, outcome: 'failed', note: '首件不合格'});
+  const old = app.read().revision;
+  app.next('start', {orderId: second, operator: '当班'});
+  app.next('station', {stationId: 'M-01', enabled: false, reason: '故障核验'});
+  app.next('conclude', {orderId: second, outcome: 'made'});
+  const current = app.read();
+  const firstKnown = trace(current, first);
+  const oldReport = trace(app.read(old), first);
+  assert.equal(oldReport.revision, old);
+  assert.equal(current.revision, old + 3);
+  assert.deepEqual(firstKnown.stationEvents, oldReport.stationEvents);
+  assert.deepEqual(firstKnown.attempts, oldReport.attempts);
+  assert.deepEqual(firstKnown.events, oldReport.events);
+  assert.ok(trace(current, second).stationEvents.some(event => event.kind === 'paused'));
+  assert.ok(!trace(current, first).stationEvents.some(event => event.kind === 'paused'));
+  assert.equal(firstKnown.consumption, 4);
+  assert.equal(trace(current, second).consumption, 4);
+  assert.match(traceCsv(oldReport), new RegExp('"' + old + '","S-001"', 'u'));
+});
+
+test('空车间、无试次工单及已撤单工单保留稳定的公开读取格式', t => {
+  const app = state(t);
+  const empty = board(app.read());
+  assert.equal(empty.revision, 0);
+  assert.equal(Object.values(empty.counts).reduce((sum, count) => sum + count, 0), 0);
+  assert.equal(empty.methods.length, 2);
+  assert.equal(empty.stations.length, 3);
+  const {orderId} = app.next('create', proposal);
+  const draft = detail(app.read(), orderId);
+  assert.equal(draft.attempt, null);
+  assert.equal(draft.start, null);
+  assert.equal(draft.lotOptions.length, 2);
+  assert.equal(draft.stationOptions.length, 3);
+  const report = trace(app.read(), orderId);
+  assert.equal(report.attempts.length, 0);
+  assert.equal(report.consumption, 0);
+  assert.equal(report.stationEvents.length, 0);
+  assert.equal(traceCsv(report).split('\r\n').length, 2);
+  app.next('cancel', {orderId, reason: '样机设计延后'});
+  const canceled = detail(app.read(), orderId);
+  assert.equal(canceled.phase, 'canceled');
+  assert.deepEqual(canceled.stationOptions, []);
+  assert.deepEqual(canceled.lotOptions, []);
+  assert.deepEqual(transfers(app.read()).items, []);
+  assert.throws(() => app.next('plan', {orderId, ...backing}), {code: 'phase_conflict'});
+});
