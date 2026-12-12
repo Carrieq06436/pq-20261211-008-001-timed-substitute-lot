@@ -7,7 +7,10 @@ import {workshopServer} from '../ledger/http.js';
 
 export function state(t, filename = ':memory:') {
   let tick = 0;
-  const ledger = openLedger(filename, () => new Date(Date.UTC(2026, 11, 11, 9, 0, tick++)));
+  const ledger = openLedger(filename, () => {
+    if (ledger.clock) return ledger.clock();
+    return new Date(Date.UTC(2026, 11, 11, 9, 0, tick++));
+  });
   t.after(() => ledger.close());
   let counter = 0;
   return {

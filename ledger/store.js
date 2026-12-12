@@ -1,7 +1,7 @@
 import {DatabaseSync} from 'node:sqlite';
 import {newFloor} from '../workshop/catalog.js';
 import {Rejected, requireRule, whole} from '../workshop/rules.js';
-import {apply} from '../workshop/trials.js';
+import {apply, expireReservations} from '../workshop/trials.js';
 import {checkFloor} from './consistency.js';
 
 function canonical(value) {
@@ -58,8 +58,25 @@ export function openLedger(filename, clock = () => new Date()) {
       requireRule(revision === floor.revision, 'stale_revision', '工单台已更新，请刷新后重看可办操作',
         409, {revision: floor.revision});
       const at = clock().toISOString();
+      const expired = expireReservations(floor, at);
+      if (action === 'start' && expired.has(input.orderId)) {
+        // 到期释放必须落版；原开工请求以同一终态回执拒绝，同编号重试得到相同结果。
+        checkFloor(floor);
+        floor.updatedAt = at;
+        floor.revision += 1;
+        const receipt = {
+          revision: floor.revision, operationId, at, orderId: input.orderId,
+          expired: true, released: true, error: 'approval_expired',
+          message: '该代料核准已过期，原预留已释放，请重新备料',
+        };
+        addRevision.run(floor.revision, JSON.stringify(floor));
+        addReceipt.run(operationId, request, floor.revision, JSON.stringify(receipt));
+        db.exec('COMMIT');
+        return {...receipt, replayed: false};
+      }
       const result = apply(floor, action, input, at);
       checkFloor(floor);
+      floor.updatedAt = at;
       floor.revision += 1;
       const receipt = {revision: floor.revision, operationId, at, ...result};
       addRevision.run(floor.revision, JSON.stringify(floor));

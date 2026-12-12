@@ -1,14 +1,14 @@
 import {methods} from '../workshop/catalog.js';
 
 const phaseStates = {
-  draft: [null],
+  draft: [null, 'expired'],
   reserved: ['reserved'],
   running: ['running'],
   failed: ['failed', 'rejected'],
   checking: ['checking'],
   accepted: ['accepted'],
   delivered: ['delivered'],
-  canceled: [null, 'canceled', 'failed', 'rejected'],
+  canceled: [null, 'canceled', 'failed', 'rejected', 'expired'],
 };
 const stockStates = {
   reserved: 'held',
@@ -18,8 +18,10 @@ const stockStates = {
   rejected: 'consumed',
   accepted: 'consumed',
   delivered: 'consumed',
+  expired: 'released',
   canceled: 'released',
 };
+const closed = ['failed', 'rejected', 'expired'];
 
 function check(condition, detail) {
   if (!condition) throw new Error('工单台账一致性错误 ' + detail);
@@ -39,12 +41,18 @@ function attemptIndex(floor) {
       const key = id + '/' + (index + 1);
       const {material, inspection, handoff} = attempt;
       const lot = floor.lots[material.lotId];
-      const terminal = ['failed', 'rejected'].includes(attempt.status);
+      const terminal = closed.includes(attempt.status);
+      const units = material.unitsPerPiece ?? method.unitsPerPiece;
       check(attempt.id === key && (attempt === last || terminal), key + ' 尝试顺序');
       check(floor.stations[attempt.stationId]?.methods.includes(method.id), key + ' 工位');
-      check(lot?.material === method.material && material.quantity === method.unitsPerPiece * order.pieces,
+      check(lot?.material === method.material && material.quantity === units * order.pieces,
         key + ' 材料');
       check(stockStates[attempt.status] === material.status, key + ' 材料状态');
+      if (material.approvalId) {
+        const approval = (order.approvals ?? []).find(item => item.id === material.approvalId);
+        check(approval?.lotId === material.lotId && approval.unitsPerPiece === units &&
+          approval.stationIds.includes(attempt.stationId), key + ' 代料核准');
+      }
       if (attempt.status === 'running') {
         check(!active.has(attempt.stationId), key + ' 工位多占');
         active.set(attempt.stationId, key);

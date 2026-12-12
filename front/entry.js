@@ -1,11 +1,12 @@
-import {atRevision, json, mutate, orderPath, RequestError} from './api.js';
-import {bench, workOrder} from './bench.js';
+import {json, mutate, RequestError} from './api.js';
+import {bench} from './bench.js';
 import {button, field, form, input, node, title} from './dom.js';
 
 const extensions = {
   materials: () => import('./materials.js'),
   handoffs: () => import('./handoffs.js'),
   trace: () => import('./trace.js'),
+  order: () => import('./work.js'),
 };
 
 const app = document.querySelector('#app');
@@ -68,7 +69,7 @@ async function submit(operation) {
     if (error instanceof RequestError && error.status < 500) {
       pending = null;
       message(error.message, true);
-      if (error.code === 'stale_revision') await loadBoard();
+      if (error.code === 'stale_revision' || error.code === 'approval_expired') await loadBoard();
     } else {
       message('未收到确认，请用原操作编号重试。', true);
     }
@@ -129,13 +130,12 @@ async function assemble(view, signal) {
   const {order, traceRevision} = selection;
   const {revision} = data;
   if (view === 'stations') return manageStations();
-  if (view === 'order') {
-    if (!order) return node('section', {class: 'empty'}, '请选择工单查看办理进度');
-    const detail = await atRevision(orderPath(order), revision, signal);
-    return workOrder(detail, send, openTrace, () => show('handoffs'));
-  }
+  if (view === 'order' && !order) return node('section', {class: 'empty'}, '请选择工单查看办理进度');
   const module = await extensions[view]();
   if (signal.aborted) return null;
+  if (view === 'order') {
+    return module.render({order, revision, signal, send, openTrace, openTransfers: () => show('handoffs')});
+  }
   return module.render({
     order, signal, send,
     revision: view === 'trace' ? traceRevision : revision,

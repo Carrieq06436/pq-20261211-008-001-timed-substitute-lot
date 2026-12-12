@@ -50,6 +50,14 @@ async function api(request, response, url, ledger) {
     requireRule(request.method === 'POST', 'wrong_method', '此操作须提交办理请求', 405);
     const payload = await body(request);
     const receipt = ledger.perform(command[1], request.headers['x-operation-id'], payload);
+    if (receipt.expired) {
+      return json(response, 409, {
+        error: receipt.error ?? 'approval_expired',
+        message: receipt.message ?? '该代料核准已过期，原预留已释放，请重新备料',
+        details: {revision: receipt.revision, orderId: receipt.orderId},
+        revision: receipt.revision,
+      });
+    }
     return json(response, receipt.replayed ? 200 : 201, receipt);
   }
   requireRule(request.method === 'GET', 'wrong_method', '此地址只提供查询', 405);

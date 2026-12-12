@@ -1,8 +1,9 @@
 import {methods} from './catalog.js';
-import {reserve, settle} from './inventory.js';
+import {lapsed, locate, register} from './approvals.js';
+import {amounts, reserve, settle} from './inventory.js';
 import {assignment, begin, finish, setStation} from './stations.js';
 import {certify, dispatch} from './custody.js';
-import {entry, notice, requireRule, text, whole} from './rules.js';
+import {Rejected, entry, notice, requireRule, text, whole} from './rules.js';
 
 function create(state, input, at) {
   const title = text(input.title, '样机名称', 60);
@@ -21,27 +22,112 @@ function allow(order, phases) {
     409, {phase: order.phase});
 }
 
-function plan(state, order, input, at) {
-  allow(order, ['draft', 'failed']);
+// 代料预留超过核准到期时间仍未开工时，释放占用的额度并把工单退回待备料。
+export function expireReservations(state, at) {
+  const expired = new Set();
+  for (const order of Object.values(state.orders)) {
+    if (order.phase !== 'reserved') continue;
+    const attempt = order.attempts.at(-1);
+    const material = attempt?.material;
+    if (material?.status !== 'held' || !material.approvalId) continue;
+    const approval = (order.approvals ?? []).find(item => item.id === material.approvalId);
+    if (!approval || !lapsed(approval, at)) continue;
+    settle(state, attempt.id, material, 'released');
+    attempt.status = 'expired';
+    attempt.closedAt = at;
+    order.phase = 'draft';
+    notice(order, 'approval_expired', at, {
+      attemptId: attempt.id,
+      approvalId: approval.id,
+      lotId: material.lotId,
+      quantity: material.quantity,
+    });
+    expired.add(order.id);
+  }
+  return expired;
+}
+
+function selection(state, order, input, at) {
   const method = methods[order.method];
   const station = assignment(state, input.stationId, method, order.pieces);
+  if (input.approvalId === undefined || input.approvalId === null || input.approvalId === '') {
+    return {method, station, unitsPerPiece: method.unitsPerPiece, approval: null};
+  }
+  const approval = locate(order, input.approvalId);
+  requireRule(!lapsed(approval, at), 'approval_expired', '该代料核准已过期', 409, {
+    approvalId: approval.id, expiresAt: approval.expiresAt,
+  });
+  requireRule(approval.stationIds.includes(station.id), 'approval_station',
+    '所选工位不在该代料核准的兼容范围内', 409, {
+      approvalId: approval.id, stationId: station.id, stationIds: approval.stationIds,
+    });
+  return {method, station, unitsPerPiece: approval.unitsPerPiece, approval};
+}
+
+function plan(state, order, input, at) {
+  allow(order, ['draft', 'failed', 'reserved']);
+  const {method, station, unitsPerPiece, approval} = selection(state, order, input, at);
+  const lotId = approval?.lotId ?? input.lotId;
+  const quantity = unitsPerPiece * order.pieces;
+  const lot = entry(state.lots, lotId, '材料批');
+  const previous = order.phase === 'reserved' ? order.attempts.at(-1) : null;
+  if (previous) {
+    requireRule(previous.material.status === 'held', 'hold_mismatch',
+      '当前预留已进入下一环节，不能改签', 409);
+    const from = previous.material.lotId;
+    if (lot.id === from) {
+      if (!approval && lot.material !== method.material) {
+        throw new Rejected('material_mismatch', '该用料与试制工艺不匹配', 409);
+      }
+      const {available} = amounts(lot);
+      requireRule(available + previous.material.quantity >= quantity, 'stock_short',
+        '该批材料可用量不足', 409, {available: available + previous.material.quantity});
+      lot.reserved[previous.id] = quantity;
+    } else {
+      const material = reserve(state, previous.id, method, lotId, order.pieces, approval);
+      settle(state, previous.id, previous.material, 'released');
+      previous.material = material;
+    }
+    previous.material.unitsPerPiece = unitsPerPiece;
+    if (previous.material.quantity !== quantity) previous.material.quantity = quantity;
+    previous.material.approvalId = approval?.id ?? null;
+    previous.stationId = station.id;
+    notice(order, 'replanned', at, {
+      attemptId: previous.id, from, lotId, quantity, unitsPerPiece,
+      approvalId: approval?.id ?? null, stationId: station.id,
+    });
+    return;
+  }
   const id = order.id + '/' + (order.attempts.length + 1);
-  const material = reserve(state, id, method, input.lotId, order.pieces);
-  order.attempts.push({id, stationId: station.id, material, status: 'reserved', reservedAt: at});
+  const material = reserve(state, id, method, lotId, order.pieces, approval);
+  order.attempts.push({
+    id, stationId: station.id, material, status: 'reserved', reservedAt: at,
+  });
   order.phase = 'reserved';
-  notice(order, 'reserved', at, {attemptId: id, stationId: station.id, lotId: material.lotId});
+  notice(order, 'reserved', at, {
+    attemptId: id, stationId: station.id, lotId, quantity,
+    unitsPerPiece, approvalId: approval?.id ?? null,
+  });
 }
 
 function start(state, order, input, at) {
   allow(order, ['reserved']);
   const current = order.attempts.at(-1);
-  const station = assignment(state, current.stationId, methods[order.method], order.pieces, true);
+  const method = methods[order.method];
+  if (current.material.approvalId) {
+    const approval = locate(order, current.material.approvalId);
+    requireRule(!lapsed(approval, at), 'approval_expired', '该代料核准已过期', 409, {
+      approvalId: approval.id, expiresAt: approval.expiresAt,
+    });
+  }
+  const station = assignment(state, current.stationId, method, order.pieces, true);
   const operator = text(input.operator, '操作员', 40);
   settle(state, current.id, current.material, 'consumed');
   begin(station, current.id, at);
   current.operator = operator;
   current.startedAt = at;
   current.status = 'running';
+  current.approvalId = current.material.approvalId ?? null;
   order.phase = 'running';
   notice(order, 'started', at, {attemptId: current.id, operator});
 }
@@ -95,6 +181,10 @@ const transitions = {
 export function apply(state, action, input, at) {
   if (action === 'create') return create(state, input, at);
   if (action === 'station') return setStation(state, input, at);
+  if (action === 'approve') {
+    const order = entry(state.orders, input.orderId, '工单');
+    return {orderId: order.id, ...register(state, order, input, at)};
+  }
   requireRule(Object.hasOwn(transitions, action), 'unknown_action', '此操作不存在', 404);
   const order = entry(state.orders, input.orderId, '工单');
   transitions[action](state, order, input, at);

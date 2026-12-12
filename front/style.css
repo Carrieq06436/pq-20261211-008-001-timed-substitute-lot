@@ -55,3 +55,8 @@ th { background: #eff3f2; }
   .site, .layout, .notices { padding-inline: .65rem; }
   .bench, .card { padding: .7rem; }
 }
+.checks { border: 1px solid var(--rule); border-radius: .35rem; padding: .45rem .55rem; display: grid; gap: .3rem; font-size: .9rem; margin: 0; }
+.checks label { display: flex; gap: .4rem; align-items: center; min-height: 1.6rem; }
+.checks input { width: auto; min-width: 1rem; }
+.approval.expired { opacity: .72; }
+.subcard h3 + .facts { margin-top: .3rem; }
